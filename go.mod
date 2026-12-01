@@ -14,7 +14,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/vishvananda/netlink v1.3.1
 	google.golang.org/grpc v1.85.0
-	k8s.io/kubelet v0.37.2
+	k8s.io/kubelet v0.37.3
 )
 
 require (
