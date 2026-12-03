@@ -207,22 +207,32 @@ RDMA shared device plugin should be deployed on nodes that:
 To allow proper node selection [Node Feature Discovery (NFD)](https://github.com/kubernetes-sigs/node-feature-discovery)
 can be used to discover the node capabilities, and expose them as node labels.
 
-1. Deploy NFD, release `v0.6.0` or new newer
+1. If NFD is not already installed, deploy an NFD release compatible with your cluster. For example:
 
-```
-# export NFD_VERSION=v0.6.0
-# kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/node-feature-discovery/$NFD_VERSION/nfd-master.yaml.template
-# kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/node-feature-discovery/$NFD_VERSION/nfd-worker-daemonset.yaml.template
-```
-
-2. Check the new labels added to the node
-
-```
-# kubectl get nodes --show-labels
+```sh
+NFD_VERSION=v0.20.1
+kubectl apply -k "https://github.com/kubernetes-sigs/node-feature-discovery/deployment/overlays/default?ref=${NFD_VERSION}"
 ```
 
-RDMA device plugin can then be deployed on nodes with `feature.node.kubernetes.io/custom-rdma.available=true`, which
-indicates that the node is RDMA capable and RDMA modules are loaded.
+2. After NFD has labeled the nodes, check which nodes have an NVIDIA/Mellanox RDMA adapter and the required modules loaded:
+
+```sh
+kubectl get nodes -l 'feature.node.kubernetes.io/rdma.capable=true,feature.node.kubernetes.io/rdma.available=true'
+```
+
+NFD's [built-in RDMA labels](https://github.com/kubernetes-sigs/node-feature-discovery/blob/v0.20.1/docs/usage/features.md#custom)
+report hardware and loaded modules separately. `rdma.capable` matches PCI vendor `15b3`, and `rdma.available` checks
+for `ib_uverbs` and `rdma_ucm`. For other RDMA hardware, use a label that identifies that hardware in place of
+`rdma.capable`. If you already run NFD, check the labels emitted by your installed release.
+
+To run the plugin only on the matching nodes, add the corresponding `nodeSelector` under `spec.template.spec` in
+[the DaemonSet](deployment/k8s/base/daemonset.yaml):
+
+```yaml
+nodeSelector:
+  feature.node.kubernetes.io/rdma.capable: "true"
+  feature.node.kubernetes.io/rdma.available: "true"
+```
 
 # Docker image
 
