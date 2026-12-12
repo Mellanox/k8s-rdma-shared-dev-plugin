@@ -210,6 +210,9 @@ var _ = Describe("resourceServer tests", func() {
 				"CDI and direct allocation must expose the same filtered devices")
 		})
 		It("allocates no character devices for an explicit empty allowlist", func() {
+			device := mocks.NewMockPciNetDevice(GinkgoT())
+			device.On("GetRdmaSpec").Return(fakeDeviceSpec)
+			device.On("GetPciAddr").Return("0000:02:00.0")
 			conf := &types.UserConfig{
 				ResourceName:        "test_server",
 				ResourcePrefix:      "rdma",
@@ -218,7 +221,7 @@ var _ = Describe("resourceServer tests", func() {
 			}
 
 			obj, err := newResourceServer(
-				conf, fakeDeviceList, "/var/lib/kubelet", true, false, "", "")
+				conf, []types.PciNetDevice{device}, "/var/lib/kubelet", true, false, "", "")
 			Expect(err).NotTo(HaveOccurred())
 			rs := obj
 
