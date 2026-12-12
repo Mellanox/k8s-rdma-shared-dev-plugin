@@ -174,6 +174,59 @@ var _ = Describe("resourceServer tests", func() {
 			Expect(rs.watchMode).To(Equal(false))
 			Expect(len(rs.devs)).To(Equal(0))
 		})
+		It("applies the RDMA device allowlist only to allocation", func() {
+			discovered := []*pluginapi.DeviceSpec{
+				{HostPath: "/dev/infiniband/rdma_cm", ContainerPath: "/dev/infiniband/rdma_cm"},
+				{HostPath: "/dev/infiniband/uverbs0", ContainerPath: "/dev/infiniband/uverbs0"},
+				{HostPath: "/dev/infiniband/umad0", ContainerPath: "/dev/infiniband/umad0"},
+				{HostPath: "/dev/infiniband/issm0", ContainerPath: "/dev/infiniband/issm0"},
+			}
+			device := mocks.NewMockPciNetDevice(GinkgoT())
+			device.On("GetRdmaSpec").Return(discovered)
+			conf := &types.UserConfig{
+				ResourceName:        "test_server",
+				ResourcePrefix:      "rdma",
+				RdmaHcaMax:          100,
+				RdmaDeviceAllowlist: []string{"rdma_cm", `uverbs[0-9]+`},
+			}
+
+			obj, err := newResourceServer(
+				conf, []types.PciNetDevice{device}, "/var/lib/kubelet", true, false, "", "")
+			Expect(err).NotTo(HaveOccurred())
+			rs := obj
+
+			Expect(rs.deviceSpec).To(ConsistOf(
+				&pluginapi.DeviceSpec{
+					HostPath:      "/dev/infiniband/rdma_cm",
+					ContainerPath: "/dev/infiniband/rdma_cm",
+				},
+				&pluginapi.DeviceSpec{
+					HostPath:      "/dev/infiniband/uverbs0",
+					ContainerPath: "/dev/infiniband/uverbs0",
+				},
+			))
+			Expect(discovered).To(HaveLen(4), "server construction must not alter discovery")
+			Expect(rs.pciDevices[0].GetRdmaSpec()).To(Equal(rs.deviceSpec),
+				"CDI and direct allocation must expose the same filtered devices")
+		})
+		It("allocates no character devices for an explicit empty allowlist", func() {
+			conf := &types.UserConfig{
+				ResourceName:        "test_server",
+				ResourcePrefix:      "rdma",
+				RdmaHcaMax:          100,
+				RdmaDeviceAllowlist: []string{},
+			}
+
+			obj, err := newResourceServer(
+				conf, fakeDeviceList, "/var/lib/kubelet", true, false, "", "")
+			Expect(err).NotTo(HaveOccurred())
+			rs := obj
+
+			Expect(rs.deviceSpec).To(BeEmpty())
+			Expect(rs.devs).To(BeEmpty())
+			Expect(rs.pciDevices).To(HaveLen(1))
+			Expect(rs.pciDevices[0].GetRdmaSpec()).To(BeEmpty())
+		})
 		It("server with plugin with invalid max number of resources", func() {
 			conf := &types.UserConfig{ResourceName: "test_server", ResourcePrefix: "rdma", RdmaHcaMax: -100}
 			rs, err := newResourceServer(conf, fakeDeviceList, "/var/lib/kubelet", true, false, "", "")
@@ -546,6 +599,69 @@ var _ = Describe("resourceServer tests", func() {
 			Expect(len(rs.deviceSpec)).To(Equal(0))
 			Expect(len(rs.devs)).To(Equal(0))
 		})
+		It("publishes new CDI identities only after writing their spec", func() {
+			specs := []*pluginapi.DeviceSpec{{HostPath: "/dev/infiniband/uverbs0"}}
+			current := mocks.NewMockPciNetDevice(GinkgoT())
+			current.On("GetPciAddr").Return("0000:01:00.0")
+			current.On("GetRdmaSpec").Return(specs).Maybe()
+			next := mocks.NewMockPciNetDevice(GinkgoT())
+			next.On("GetPciAddr").Return("0000:02:00.0")
+			next.On("GetRdmaSpec").Return(specs).Maybe()
+
+			cdi := &cdiMocks.CDI{}
+			rs := &resourceServer{
+				updateResource:  make(chan bool, 1),
+				deviceSpec:      specs,
+				pciDevices:      []types.PciNetDevice{current},
+				useCdi:          true,
+				cdi:             cdi,
+				cdiResourceName: "test",
+			}
+			cdi.On("CreateCDISpec",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					pending := args.Get(3).([]types.PciNetDevice)
+					Expect(pending[0].GetPciAddr()).To(Equal("0000:02:00.0"))
+					Expect(rs.pciDevices[0].GetPciAddr()).To(Equal("0000:01:00.0"))
+				}).
+				Return(nil).
+				Once()
+
+			rs.UpdateDevices([]types.PciNetDevice{next})
+
+			Expect(rs.updateResource).To(Receive())
+			Expect(rs.pciDevices[0].GetPciAddr()).To(Equal("0000:02:00.0"))
+			cdi.AssertExpectations(GinkgoT())
+		})
+		It("retains the active CDI identities when writing the new spec fails", func() {
+			specs := []*pluginapi.DeviceSpec{{HostPath: "/dev/infiniband/uverbs0"}}
+			current := mocks.NewMockPciNetDevice(GinkgoT())
+			current.On("GetPciAddr").Return("0000:01:00.0")
+			current.On("GetRdmaSpec").Return(specs).Maybe()
+			next := mocks.NewMockPciNetDevice(GinkgoT())
+			next.On("GetPciAddr").Return("0000:02:00.0")
+			next.On("GetRdmaSpec").Return(specs).Maybe()
+
+			cdi := &cdiMocks.CDI{}
+			cdi.On("CreateCDISpec",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(errors.New("write failed")).
+				Once()
+			rs := &resourceServer{
+				updateResource:  make(chan bool, 1),
+				deviceSpec:      specs,
+				pciDevices:      []types.PciNetDevice{current},
+				useCdi:          true,
+				cdi:             cdi,
+				cdiResourceName: "test",
+			}
+
+			rs.UpdateDevices([]types.PciNetDevice{next})
+
+			Consistently(rs.updateResource, 10*time.Millisecond).ShouldNot(Receive())
+			Expect(rs.pciDevices[0].GetPciAddr()).To(Equal("0000:01:00.0"))
+			cdi.AssertExpectations(GinkgoT())
+		})
 	})
 	Context("devicesChanged", func() {
 		It("device is present and did not change", func() {
@@ -565,6 +681,43 @@ var _ = Describe("resourceServer tests", func() {
 			newDeviceList := []*pluginapi.DeviceSpec{{HostPath: "/foo/bar2"}}
 			changed := devicesChanged(deviceList, newDeviceList)
 			Expect(changed).To(BeTrue())
+		})
+	})
+	Context("pciDevicesChanged", func() {
+		newDevice := func(pciAddress string, specs []*pluginapi.DeviceSpec) types.PciNetDevice {
+			device := mocks.NewMockPciNetDevice(GinkgoT())
+			device.On("GetPciAddr").Return(pciAddress)
+			device.On("GetRdmaSpec").Return(specs).Maybe()
+			return device
+		}
+
+		It("does not report identical CDI device groups as changed", func() {
+			specs := []*pluginapi.DeviceSpec{{HostPath: "/dev/infiniband/uverbs0"}}
+			current := []types.PciNetDevice{newDevice("0000:01:00.0", specs)}
+			next := []types.PciNetDevice{newDevice("0000:01:00.0", specs)}
+
+			Expect(pciDevicesChanged(current, next)).To(BeFalse())
+		})
+
+		It("detects a PCI identity change with stable character-device paths", func() {
+			specs := []*pluginapi.DeviceSpec{{HostPath: "/dev/infiniband/uverbs0"}}
+			current := []types.PciNetDevice{newDevice("0000:01:00.0", specs)}
+			next := []types.PciNetDevice{newDevice("0000:02:00.0", specs)}
+
+			Expect(pciDevicesChanged(current, next)).To(BeTrue())
+		})
+
+		It("detects regrouped character devices under the same PCI identity", func() {
+			current := []types.PciNetDevice{newDevice(
+				"0000:01:00.0",
+				[]*pluginapi.DeviceSpec{{HostPath: "/dev/infiniband/uverbs0"}},
+			)}
+			next := []types.PciNetDevice{newDevice(
+				"0000:01:00.0",
+				[]*pluginapi.DeviceSpec{{HostPath: "/dev/infiniband/uverbs1"}},
+			)}
+
+			Expect(pciDevicesChanged(current, next)).To(BeTrue())
 		})
 	})
 	DescribeTable("registering with Kubelet",

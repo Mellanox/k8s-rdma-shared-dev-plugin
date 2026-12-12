@@ -54,11 +54,12 @@ type Selectors struct {
 
 // UserConfig configuration for device plugin
 type UserConfig struct {
-	ResourceName   string    `json:"resourceName"`
-	ResourcePrefix string    `json:"resourcePrefix"`
-	RdmaHcaMax     int       `json:"rdmaHcaMax"`
-	Devices        []string  `json:"devices"`
-	Selectors      Selectors `json:"selectors"`
+	ResourceName        string    `json:"resourceName"`
+	ResourcePrefix      string    `json:"resourcePrefix"`
+	RdmaHcaMax          int       `json:"rdmaHcaMax"`
+	RdmaDeviceAllowlist []string  `json:"rdmaDeviceAllowlist"`
+	Devices             []string  `json:"devices"`
+	Selectors           Selectors `json:"selectors"`
 }
 
 // UserConfigList config list for servers
