@@ -43,6 +43,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,7 +104,7 @@ type resourceServer struct {
 	health         chan *pluginapi.Device
 	rsConnector    types.ResourceServerPort
 	rdmaHcaMax     int
-	// mutex protects devs and deviceSpec
+	// mutex protects devs, deviceSpec and pciDevices.
 	mutex sync.RWMutex
 	// lifecycleMu serializes Start/Stop/Restart and socket ownership cleanup
 	lifecycleMu      sync.Mutex
@@ -112,6 +113,7 @@ type resourceServer struct {
 	devs             []*pluginapi.Device
 	deviceSpec       []*pluginapi.DeviceSpec
 	pciDevices       []types.PciNetDevice
+	deviceAllowlist  []*regexp.Regexp
 	useCdi           bool
 	cdi              cdi.CDI
 	cdiResourceName  string
@@ -247,7 +249,12 @@ func newResourceServer(
 		return nil, fmt.Errorf("error: Empty resourcePrefix")
 	}
 
-	deviceSpec := getDevicesSpec(devices)
+	deviceAllowlist, err := compileRdmaDeviceAllowlist(config.RdmaDeviceAllowlist)
+	if err != nil {
+		return nil, err
+	}
+	allocationDevices := filterRdmaDevicesForAllocation(devices, deviceAllowlist)
+	deviceSpec := getDevicesSpec(allocationDevices)
 
 	if len(deviceSpec) > 0 {
 		for n := 0; n < config.RdmaHcaMax; n++ {
@@ -283,7 +290,8 @@ func newResourceServer(
 		health:            make(chan *pluginapi.Device),
 		rsConnector:       &resourcesServerPort{},
 		rdmaHcaMax:        config.RdmaHcaMax,
-		pciDevices:        devices,
+		pciDevices:        allocationDevices,
+		deviceAllowlist:   deviceAllowlist,
 		useCdi:            useCdi,
 		cdi:               cdi.New(),
 		cdiResourceName:   resourcePoolID(config.ResourcePrefix + "/" + config.ResourceName),
@@ -602,17 +610,17 @@ func (instance *resourceServerInstance) ListAndWatch(_ *pluginapi.Empty,
 	log.Printf("ListAndWatch called by kubelet for: %s", rs.resourceName)
 	resp := new(pluginapi.ListAndWatchResponse)
 
-	// Send initial list of devices
-	if err := rs.sendDevices(resp, s); err != nil {
+	// A CDI allocation must never reference identities that have not been
+	// written yet, so make the initial spec durable before advertising devices.
+	if err := rs.updateCDISpec(); err != nil {
+		log.Printf("cannot update CDI specs: %v", err)
 		instance.recoverStream()
 		return err
 	}
 
-	rs.mutex.RLock()
-	err := rs.updateCDISpec()
-	rs.mutex.RUnlock()
-	if err != nil {
-		log.Printf("cannot update CDI specs: %v", err)
+	// Send initial list of devices
+	if err := rs.sendDevices(resp, s); err != nil {
+		instance.recoverStream()
 		return err
 	}
 
@@ -638,11 +646,6 @@ func (instance *resourceServerInstance) ListAndWatch(_ *pluginapi.Empty,
 				instance.recoverStream()
 				return err
 			}
-			err := rs.updateCDISpec()
-			if err != nil {
-				log.Printf("cannot update CDI specs: %v", err)
-				return err
-			}
 		}
 	}
 }
@@ -652,8 +655,21 @@ func (rs *resourceServer) updateCDISpec() error {
 	if !rs.useCdi {
 		return nil
 	}
+
+	rs.mutex.Lock()
+	defer rs.mutex.Unlock()
+
+	pciDevices := append([]types.PciNetDevice(nil), rs.pciDevices...)
+	return rs.writeCDISpec(pciDevices)
+}
+
+func (rs *resourceServer) writeCDISpec(pciDevices []types.PciNetDevice) error {
+	if !rs.useCdi {
+		return nil
+	}
+
 	err := rs.cdi.CreateCDISpec(
-		cdiResourcePrefix, cdiResourceKind, rs.cdiSpecName, rs.pciDevices, rs.cdiDeviceAliases)
+		cdiResourcePrefix, cdiResourceKind, rs.cdiSpecName, pciDevices, rs.cdiDeviceAliases)
 	if err != nil {
 		log.Printf("updateCDISpec(): error creating CDI spec: %v", err)
 		return err
@@ -923,18 +939,36 @@ func (rs *resourceServer) UpdateDevices(devices []types.PciNetDevice) {
 		}
 	}()
 
-	// Get device spec
-	deviceSpec := getDevicesSpec(devices)
+	// Device discovery remains unfiltered; only the specs exposed to a
+	// container are reduced to the configured allowlist.
+	allocationDevices := filterRdmaDevicesForAllocation(devices, rs.deviceAllowlist)
+	deviceSpec := getDevicesSpec(allocationDevices)
+	deviceSpecChanged := devicesChanged(rs.deviceSpec, deviceSpec)
+	cdiSpecChanged := rs.useCdi && pciDevicesChanged(rs.pciDevices, allocationDevices)
 
-	// If not devices not changed skip
-	if !devicesChanged(rs.deviceSpec, deviceSpec) {
+	// Publish new CDI identities only after their spec is durable. Allocate
+	// holds the same mutex, so it can observe either the complete old state or
+	// the complete new state, never annotations for a missing CDI device.
+	if cdiSpecChanged {
+		if err := rs.writeCDISpec(allocationDevices); err != nil {
+			log.Printf("cannot update CDI specs for %q: %v", rs.resourceName, err)
+			return
+		}
+	}
+	rs.pciDevices = allocationDevices
+
+	if !deviceSpecChanged && !cdiSpecChanged {
 		log.Printf("no changes to devices for \"%s\"", rs.resourceName)
 		log.Printf("exposing \"%d\" devices", len(rs.devs))
 		return
 	}
 
-	rs.deviceSpec = deviceSpec
 	needUpdate = true
+	if !deviceSpecChanged {
+		return
+	}
+
+	rs.deviceSpec = deviceSpec
 
 	// In case no RDMA resource report 0 resources
 	if len(rs.deviceSpec) == 0 {
@@ -984,6 +1018,23 @@ func devicesChanged(deviceList, newDeviceList []*pluginapi.DeviceSpec) bool {
 
 	for _, dev := range newDeviceList {
 		if _, exists := deviceListMap[dev.HostPath]; !exists {
+			return true
+		}
+	}
+
+	return false
+}
+
+// pciDevicesChanged detects changes to the CDI device identity or to the
+// grouping of character devices under each PCI function.
+func pciDevicesChanged(deviceList, newDeviceList []types.PciNetDevice) bool {
+	if len(deviceList) != len(newDeviceList) {
+		return true
+	}
+
+	for index := range deviceList {
+		if deviceList[index].GetPciAddr() != newDeviceList[index].GetPciAddr() ||
+			devicesChanged(deviceList[index].GetRdmaSpec(), newDeviceList[index].GetRdmaSpec()) {
 			return true
 		}
 	}
