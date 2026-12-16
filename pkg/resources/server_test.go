@@ -879,6 +879,36 @@ var _ = Describe("resourceServer tests", func() {
 			Expect(os.IsNotExist(err)).To(BeTrue())
 		})
 
+		It("real Stop keeps the socket of a replacement that is bound but not listening yet", func() {
+			dir, err := os.MkdirTemp("", "rdma-sock-stop-bound-*")
+			Expect(err).NotTo(HaveOccurred())
+			defer os.RemoveAll(dir)
+			sockPath := filepath.Join(dir, "test.sock")
+
+			oldRS := &resourceServer{
+				resourceName: "rdma/test",
+				socketName:   "test.sock",
+				socketPath:   sockPath,
+				watchMode:    true,
+				stopWatcher:  make(chan bool),
+				health:       make(chan *pluginapi.Device),
+				rsConnector:  &resourcesServerPort{},
+			}
+			Expect(oldRS.Start()).To(Succeed())
+
+			// A replacement that could not take the path lock can be between
+			// bind and listen when the outgoing server stops.
+			Expect(os.Remove(sockPath)).To(Succeed())
+			fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+			Expect(err).NotTo(HaveOccurred())
+			defer syscall.Close(fd)
+			Expect(syscall.Bind(fd, &syscall.SockaddrUnix{Name: sockPath})).To(Succeed())
+
+			Expect(oldRS.Stop()).To(Succeed())
+			_, err = os.Lstat(sockPath)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		It("real Stop removes its own socket while a client is still connected", func() {
 			dir, err := os.MkdirTemp("", "rdma-sock-stop-conn-*")
 			Expect(err).NotTo(HaveOccurred())

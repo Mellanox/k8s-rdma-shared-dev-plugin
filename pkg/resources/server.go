@@ -798,12 +798,15 @@ func (rs *resourceServer) shouldRemoveSocketPathLocked() bool {
 // Column indexes in /proc/net/unix rows:
 // Num RefCount Protocol Flags Type St Inode Path.
 const (
+	procNetUnixStateField = 5
 	procNetUnixInodeField = 6
 	procNetUnixPathField  = 7
+
+	// SS_UNCONNECTED, the state of sockets that are bound or listening.
+	procNetUnixUnconnected = "01"
 )
 
-// unixSocketInodesForPathFiltered returns sockfs inodes bound to path in
-// /proc/net/unix, optionally limited to listening sockets.
+// unixSocketInodesForPath returns sockfs inodes bound to path in /proc/net/unix.
 //
 // /proc/net/unix only lists sockets of the reader's network namespace. The
 // ownership check is sound because the plugin DaemonSet runs with
@@ -813,6 +816,13 @@ const (
 // replacement's socket.
 // On Linux, Fstat on a Unix listen fd yields a sockfs inode that matches this
 // table, not the filesystem inode from Lstat on the pathname.
+//
+// The server side of a client connection is listed under the listener's path
+// too, but does not own the binding, so connected sockets are skipped.
+func unixSocketInodesForPath(socketPath string) ([]uint64, error) {
+	return unixSocketInodesForPathFiltered(socketPath, false)
+}
+
 func unixSocketInodesForPathFiltered(socketPath string, listenersOnly bool) ([]uint64, error) {
 	f, err := os.Open("/proc/net/unix")
 	if err != nil {
@@ -828,6 +838,9 @@ func unixSocketInodesForPathFiltered(socketPath string, listenersOnly bool) ([]u
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) <= procNetUnixPathField {
+			continue
+		}
+		if fields[procNetUnixStateField] != procNetUnixUnconnected {
 			continue
 		}
 		// SO_ACCEPTCON marks a listening Unix socket.
@@ -850,10 +863,8 @@ func unixSocketInodesForPathFiltered(socketPath string, listenersOnly bool) ([]u
 	return inos, sc.Err()
 }
 
-// socketPathOwnedSolelyBy reports whether ino is the only listener bound to
-// socketPath. Accepted connections carry the path too but do not own it.
 func socketPathOwnedSolelyBy(socketPath string, ino uint64) bool {
-	inos, err := unixSocketInodesForPathFiltered(socketPath, true)
+	inos, err := unixSocketInodesForPath(socketPath)
 	if err != nil {
 		log.Printf("warning: cannot verify socket ownership for %s: %v", socketPath, err)
 		return false
@@ -871,7 +882,7 @@ func (rs *resourceServer) cleanup() error {
 
 // cleanupLocked removes the registration socket pathname.
 // socketOwnerNone: unconditional remove so Start can reclaim a stale sock.
-// socketOwnerKnown: remove only if this server is the sole listener on the path.
+// socketOwnerKnown: remove only if this server is the sole /proc/net/unix binder.
 // socketOwnerUnknown: refuse remove (failed post-Listen capture).
 // Caller must hold lifecycleMu.
 func (rs *resourceServer) cleanupLocked() error {
