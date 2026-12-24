@@ -798,8 +798,12 @@ func (rs *resourceServer) shouldRemoveSocketPathLocked() bool {
 // Column indexes in /proc/net/unix rows:
 // Num RefCount Protocol Flags Type St Inode Path.
 const (
+	procNetUnixStateField = 5
 	procNetUnixInodeField = 6
 	procNetUnixPathField  = 7
+
+	// SS_UNCONNECTED, the state of sockets that are bound or listening.
+	procNetUnixUnconnected = "01"
 )
 
 // unixSocketInodesForPath returns sockfs inodes bound to path in /proc/net/unix.
@@ -812,6 +816,9 @@ const (
 // replacement's socket.
 // On Linux, Fstat on a Unix listen fd yields a sockfs inode that matches this
 // table, not the filesystem inode from Lstat on the pathname.
+//
+// The server side of a client connection is listed under the listener's path
+// too, but does not own the binding, so connected sockets are skipped.
 func unixSocketInodesForPath(socketPath string) ([]uint64, error) {
 	return unixSocketInodesForPathFiltered(socketPath, false)
 }
@@ -831,6 +838,9 @@ func unixSocketInodesForPathFiltered(socketPath string, listenersOnly bool) ([]u
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) <= procNetUnixPathField {
+			continue
+		}
+		if fields[procNetUnixStateField] != procNetUnixUnconnected {
 			continue
 		}
 		// SO_ACCEPTCON marks a listening Unix socket.

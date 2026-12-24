@@ -57,6 +57,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 )
@@ -873,6 +874,70 @@ var _ = Describe("resourceServer tests", func() {
 				rsConnector:  &resourcesServerPort{},
 			}
 			Expect(rs.Start()).To(Succeed())
+			Expect(rs.Stop()).To(Succeed())
+			_, err = os.Lstat(sockPath)
+			Expect(os.IsNotExist(err)).To(BeTrue())
+		})
+
+		It("real Stop keeps the socket of a replacement that is bound but not listening yet", func() {
+			dir, err := os.MkdirTemp("", "rdma-sock-stop-bound-*")
+			Expect(err).NotTo(HaveOccurred())
+			defer os.RemoveAll(dir)
+			sockPath := filepath.Join(dir, "test.sock")
+
+			oldRS := &resourceServer{
+				resourceName: "rdma/test",
+				socketName:   "test.sock",
+				socketPath:   sockPath,
+				watchMode:    true,
+				stopWatcher:  make(chan bool),
+				health:       make(chan *pluginapi.Device),
+				rsConnector:  &resourcesServerPort{},
+			}
+			Expect(oldRS.Start()).To(Succeed())
+
+			// A replacement that could not take the path lock can be between
+			// bind and listen when the outgoing server stops.
+			Expect(os.Remove(sockPath)).To(Succeed())
+			fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+			Expect(err).NotTo(HaveOccurred())
+			defer syscall.Close(fd)
+			Expect(syscall.Bind(fd, &syscall.SockaddrUnix{Name: sockPath})).To(Succeed())
+
+			Expect(oldRS.Stop()).To(Succeed())
+			_, err = os.Lstat(sockPath)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("real Stop removes its own socket while a client is still connected", func() {
+			dir, err := os.MkdirTemp("", "rdma-sock-stop-conn-*")
+			Expect(err).NotTo(HaveOccurred())
+			defer os.RemoveAll(dir)
+			sockPath := filepath.Join(dir, "test.sock")
+
+			rs := &resourceServer{
+				resourceName: "rdma/test",
+				socketName:   "test.sock",
+				socketPath:   sockPath,
+				watchMode:    true,
+				stopWatcher:  make(chan bool),
+				health:       make(chan *pluginapi.Device),
+				rsConnector:  &resourcesServerPort{},
+			}
+			Expect(rs.Start()).To(Succeed())
+
+			// Kubelet keeps a ListAndWatch stream open, so the accepted side of
+			// its connection shows up under the same path in /proc/net/unix.
+			conn, err := grpc.NewClient("unix://"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			stream, err := pluginapi.NewDevicePluginClient(conn).ListAndWatch(ctx, &pluginapi.Empty{})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = stream.Recv()
+			Expect(err).NotTo(HaveOccurred())
+
 			Expect(rs.Stop()).To(Succeed())
 			_, err = os.Lstat(sockPath)
 			Expect(os.IsNotExist(err)).To(BeTrue())
