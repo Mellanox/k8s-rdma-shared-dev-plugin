@@ -149,6 +149,7 @@ The plugin has several configuration fields, this section explains each field us
     {
       "resourceName": "hca_shared_devices_b",
       "rdmaHcaMax": 500,
+      "rdmaDeviceAllowlist": ["rdma_cm", "uverbs[0-9]+"],
       "selectors": {
         "vendors": ["15b3"],
         "deviceIDs": ["1017"],
@@ -172,6 +173,7 @@ changes. Notes:
 | "resourceName"   | Y        | Endpoint resource name. Should not contain special characters, must be unique in the scope of the resource prefix                 | string           | -             | "hca_shared_devices_a"                                  |
 | "resourcePrefix" | N        | Endpoint resource prefix. Should not contain special characters                                                                   | string           | "rdma"        | "example_prefix"                                        |
 | "rdmaHcaMax"     | Y        | Maximum number of RDMA resources that can be provided by the device plugin resource                                               | Integer          | -             | 1000                                                    |
+| "rdmaDeviceAllowlist" | N   | RE2 patterns matched against complete RDMA character-device basenames at allocation                                               | `string` list    | all devices   | ["rdma_cm", "uverbs[0-9]+"]                             |
 | "selectors"      | N        | A map of device selectors for filtering the devices. refer to [Device Selectors](#devices-selectors) section for more information | json object      | -             | selectors": {"vendors": ["15b3"],"deviceIDs": ["1017"]} |
 | "devices"        | N        | A list of devices names to be selected, same as "ifNames" selector                                                                | `string` list    | -             | ["ib0", "ib1"]                                          |
 
@@ -192,6 +194,11 @@ removing, or changing selectors for pools in a way that reassigns a compatibilit
 writers can define the same name in two specs, making saved allocations unresolvable. The default
 DaemonSet rollout uses stop-before-start.
 
+
+`rdmaDeviceAllowlist` limits only the character devices mounted into allocated containers. Device discovery and
+verification still inspect the complete mapped device set. Each pattern is implicitly anchored to the complete basename;
+for example, `uverbs[0-9]+` matches `uverbs0` but not `uverbs` or `uverbs0-extra`. Omitting the field preserves the
+legacy behavior of allocating every mapped RDMA character device; setting it to an empty list allocates none.
 
 ## Devices Selectors
 

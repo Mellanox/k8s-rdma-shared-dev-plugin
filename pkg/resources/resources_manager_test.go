@@ -98,6 +98,7 @@ var _ = Describe("ResourcesManger", func() {
            {
              "resourceName": "hca_shared_devices_b",
              "rdmaHcaMax": 500,
+             "rdmaDeviceAllowlist": ["rdma_cm", "uverbs[0-9]+"],
              "selectors": {"vendors": ["15b3"],
                            "deviceIDs": ["1017"],
                            "ifNames": ["ib2", "ib3"]}
@@ -120,6 +121,7 @@ var _ = Describe("ResourcesManger", func() {
 			Expect(len(rm.configList[1].Selectors.Vendors)).To(Equal(1))
 			Expect(len(rm.configList[1].Selectors.DeviceIDs)).To(Equal(1))
 			Expect(len(rm.configList[1].Selectors.IfNames)).To(Equal(2))
+			Expect(rm.configList[1].RdmaDeviceAllowlist).To(Equal([]string{"rdma_cm", "uverbs[0-9]+"}))
 			Expect(rm.PeriodicUpdateInterval).To(Equal(30 * time.Second))
 		})
 		It("Read valid config file with default periodic update", func() {
@@ -210,6 +212,19 @@ var _ = Describe("ResourcesManger", func() {
 			rm.configList = configlist
 			err := rm.ValidateConfigs()
 			Expect(err).ToNot(HaveOccurred())
+		})
+		It("Rejects an invalid RDMA device allowlist pattern", func() {
+			rm := &resourceManager{
+				configList: []*types.UserConfig{{
+					ResourceName:        "test_config",
+					RdmaHcaMax:          100,
+					RdmaDeviceAllowlist: []string{"["},
+					Selectors:           types.Selectors{IfNames: []string{"eth1"}},
+				}},
+			}
+
+			err := rm.ValidateConfigs()
+			Expect(err).To(MatchError(ContainSubstring(`invalid RDMA device allowlist pattern "["`)))
 		})
 		It("Valid config list with 0 number of resources", func() {
 			var configlist []*types.UserConfig

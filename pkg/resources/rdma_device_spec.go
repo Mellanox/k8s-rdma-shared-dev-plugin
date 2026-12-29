@@ -19,6 +19,7 @@ package resources
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -29,6 +30,11 @@ import (
 
 type rdmaDeviceSpec struct {
 	rdmaDevs []string
+}
+
+type allocationPciNetDevice struct {
+	types.PciNetDevice
+	rdmaSpec []*pluginapi.DeviceSpec
 }
 
 // Required RDMA devices
@@ -70,4 +76,74 @@ func containsRdmaDev(devSpecs []*pluginapi.DeviceSpec, rdmaDev string) bool {
 	}
 
 	return false
+}
+
+func compileRdmaDeviceAllowlist(patterns []string) ([]*regexp.Regexp, error) {
+	if patterns == nil {
+		return nil, nil
+	}
+
+	allowlist := make([]*regexp.Regexp, 0, len(patterns))
+	for _, pattern := range patterns {
+		if _, err := regexp.Compile(pattern); err != nil {
+			return nil, fmt.Errorf("invalid RDMA device allowlist pattern %q: %w", pattern, err)
+		}
+
+		// The standalone compile above prevents unmatched syntax from escaping
+		// this group; the second compile makes complete-basename matching part
+		// of the expression so alternatives retain normal regex semantics.
+		compiled, err := regexp.Compile("^(?:" + pattern + ")$")
+		if err != nil {
+			return nil, fmt.Errorf("invalid RDMA device allowlist pattern %q: %w", pattern, err)
+		}
+		allowlist = append(allowlist, compiled)
+	}
+
+	return allowlist, nil
+}
+
+func filterRdmaDeviceSpecs(
+	deviceSpecs []*pluginapi.DeviceSpec, allowlist []*regexp.Regexp,
+) []*pluginapi.DeviceSpec {
+	if allowlist == nil {
+		return deviceSpecs
+	}
+
+	filtered := make([]*pluginapi.DeviceSpec, 0, len(deviceSpecs))
+	for _, deviceSpec := range deviceSpecs {
+		if deviceSpec == nil || deviceSpec.HostPath != deviceSpec.ContainerPath {
+			continue
+		}
+		deviceName := path.Base(deviceSpec.HostPath)
+		for _, allowed := range allowlist {
+			if allowed.MatchString(deviceName) {
+				filtered = append(filtered, deviceSpec)
+				break
+			}
+		}
+	}
+
+	return filtered
+}
+
+func filterRdmaDevicesForAllocation(
+	devices []types.PciNetDevice, allowlist []*regexp.Regexp,
+) []types.PciNetDevice {
+	if allowlist == nil {
+		return devices
+	}
+
+	filtered := make([]types.PciNetDevice, 0, len(devices))
+	for _, device := range devices {
+		filtered = append(filtered, &allocationPciNetDevice{
+			PciNetDevice: device,
+			rdmaSpec:     filterRdmaDeviceSpecs(device.GetRdmaSpec(), allowlist),
+		})
+	}
+
+	return filtered
+}
+
+func (device *allocationPciNetDevice) GetRdmaSpec() []*pluginapi.DeviceSpec {
+	return device.rdmaSpec
 }

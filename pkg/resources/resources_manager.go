@@ -177,6 +177,9 @@ func (rm *resourceManager) ValidateConfigs() error {
 		if conf.RdmaHcaMax < 0 {
 			return fmt.Errorf("error: Invalid value for rdmaHcaMax < 0: %d", conf.RdmaHcaMax)
 		}
+		if _, err := compileRdmaDeviceAllowlist(conf.RdmaDeviceAllowlist); err != nil {
+			return fmt.Errorf("error: resource %q: %w", conf.ResourceName, err)
+		}
 
 		isEmptySelector := utils.IsEmptySelector(&(conf.Selectors))
 		if isEmptySelector && len(conf.Devices) == 0 {
@@ -278,8 +281,8 @@ func (rm *resourceManager) InitServers() error {
 				aliasPoolName = config.ResourceName
 			}
 			rs.cdiDeviceAliases = append(
-				cdi.ClaimDeviceAliases(cdiClaimedAliases, "", filteredDevices),
-				cdi.ClaimDeviceAliases(cdiClaimedAliases, aliasPoolName, filteredDevices)...,
+				cdi.ClaimDeviceAliases(cdiClaimedAliases, "", rs.pciDevices),
+				cdi.ClaimDeviceAliases(cdiClaimedAliases, aliasPoolName, rs.pciDevices)...,
 			)
 		}
 		rm.resourceServers = append(rm.resourceServers, rs)
