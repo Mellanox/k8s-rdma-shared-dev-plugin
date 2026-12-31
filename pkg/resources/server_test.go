@@ -942,6 +942,48 @@ var _ = Describe("resourceServer tests", func() {
 			_, err = os.Lstat(sockPath)
 			Expect(os.IsNotExist(err)).To(BeTrue())
 		})
+
+		It("real Stop keeps a replacement's socket while a client is still connected to the old server", func() {
+			dir, err := os.MkdirTemp("", "rdma-sock-stop-roll-*")
+			Expect(err).NotTo(HaveOccurred())
+			defer os.RemoveAll(dir)
+			sockPath := filepath.Join(dir, "test.sock")
+
+			oldRS := &resourceServer{
+				resourceName: "rdma/test",
+				socketName:   "test.sock",
+				socketPath:   sockPath,
+				watchMode:    true,
+				stopWatcher:  make(chan bool),
+				health:       make(chan *pluginapi.Device),
+				rsConnector:  &resourcesServerPort{},
+			}
+			Expect(oldRS.Start()).To(Succeed())
+
+			// The accepted side of this stream stays listed under the path after
+			// the replacement has bound it.
+			conn, err := grpc.NewClient("unix://"+sockPath, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			stream, err := pluginapi.NewDevicePluginClient(conn).ListAndWatch(ctx, &pluginapi.Empty{})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = stream.Recv()
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(os.Remove(sockPath)).To(Succeed())
+			replacement, err := net.Listen("unix", sockPath)
+			Expect(err).NotTo(HaveOccurred())
+			defer replacement.Close()
+			before, err := os.Lstat(sockPath)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(oldRS.Stop()).To(Succeed())
+			after, err := os.Lstat(sockPath)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(os.SameFile(before, after)).To(BeTrue())
+		})
 	})
 
 	Context("replacement binding after the outgoing ownership check", func() {

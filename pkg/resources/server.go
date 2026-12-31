@@ -504,8 +504,8 @@ func (rs *resourceServer) restartIfCurrent(generation uint64) error {
 	return rs.startWithPathLockLocked(unlock)
 }
 
-// Caller holds lifecycleMu and the path lock. Inspect listeners only: accepted
-// connections also carry the path in /proc/net/unix but do not own the binding.
+// Caller holds lifecycleMu and the path lock. Inspect listeners only: a socket
+// that is bound but not listening yet cannot be the server being recovered.
 func (rs *resourceServer) canRecoverSocketLocked() bool {
 	info, err := os.Lstat(rs.socketPath)
 	if os.IsNotExist(err) {
@@ -802,6 +802,7 @@ const (
 	procNetUnixInodeField = 6
 	procNetUnixPathField  = 7
 
+	// The St column is the socket state in hex (printed with %02X). 01 is
 	// SS_UNCONNECTED, the state of sockets that are bound or listening.
 	procNetUnixUnconnected = "01"
 )
@@ -823,6 +824,8 @@ func unixSocketInodesForPath(socketPath string) ([]uint64, error) {
 	return unixSocketInodesForPathFiltered(socketPath, false)
 }
 
+// unixSocketInodesForPathFiltered skips connected sockets for every caller.
+// listenersOnly also skips sockets that are bound but not listening yet.
 func unixSocketInodesForPathFiltered(socketPath string, listenersOnly bool) ([]uint64, error) {
 	f, err := os.Open("/proc/net/unix")
 	if err != nil {
